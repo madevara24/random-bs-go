@@ -47,6 +47,11 @@ type MergeGateOps interface {
 	// ResumeWithFeedback resumes the original coding session with review
 	// CONCERNS or CI failure text, ahead of the loop's next round.
 	ResumeWithFeedback(text string) error
+	// PushHead pushes whatever the resumed coding session just committed to
+	// the PR's head branch on origin -- called immediately after every
+	// ResumeWithFeedback that returns nil, so the next round's RunReview/
+	// WaitForCI actually see the fix rather than a stale pre-fix branch tip.
+	PushHead() error
 	// AlertRoundLimitHit fires once, only if the loop exhausts its budget
 	// without a clean merge.
 	AlertRoundLimitHit()
@@ -89,6 +94,9 @@ func RunMergeGateLoop(ops MergeGateOps) error {
 			if err := ops.ResumeWithFeedback(feedback); err != nil {
 				return fmt.Errorf("runner: resuming after CONCERNS (round %d): %w", round, err)
 			}
+			if err := ops.PushHead(); err != nil {
+				return fmt.Errorf("runner: pushing after CONCERNS resume (round %d): %w", round, err)
+			}
 			continue
 		}
 
@@ -104,6 +112,9 @@ func RunMergeGateLoop(ops MergeGateOps) error {
 		}
 		if err := ops.ResumeWithFeedback(failureLog); err != nil {
 			return fmt.Errorf("runner: resuming after CI failure (round %d): %w", round, err)
+		}
+		if err := ops.PushHead(); err != nil {
+			return fmt.Errorf("runner: pushing after CI-failure resume (round %d): %w", round, err)
 		}
 	}
 

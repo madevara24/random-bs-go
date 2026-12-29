@@ -478,3 +478,191 @@ func TestIntegrationFeedbackResumesLastUnit(t *testing.T) {
 		t.Errorf("coding invocation args = %q, want them to include --resume last-unit-session", logData)
 	}
 }
+
+// originURL resolves testTargetRepoPath's own origin remote -- the local
+// bare repo every push-based test in this package already pushes against
+// (see e.g. TestGitDiffMissingLocalBranch), reused here instead of a
+// separately constructed bare repo.
+func originURL(t *testing.T) string {
+	t.Helper()
+	out, err := exec.Command("git", "-C", testTargetRepoPath, "remote", "get-url", "origin").CombinedOutput()
+	if err != nil {
+		t.Fatalf("resolving origin URL: %v\n%s", err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// TestPushHeadPushesNewCommit confirms PushHead actually sends a commit
+// that was only ever made locally (no push beforehand) to origin.
+func TestPushHeadPushesNewCommit(t *testing.T) {
+	branch := fmt.Sprintf("mergegate-pushhead-new-test-%d", time.Now().UnixNano())
+	runGit(t, testTargetRepoPath, "checkout", "main")
+	runGit(t, testTargetRepoPath, "checkout", "-b", branch)
+	runGit(t, testTargetRepoPath, "push", "-u", "origin", branch)
+	t.Cleanup(func() {
+		exec.Command("git", "-C", testTargetRepoPath, "push", "origin", "--delete", branch).Run()
+		exec.Command("git", "-C", testTargetRepoPath, "checkout", "main").Run()
+		exec.Command("git", "-C", testTargetRepoPath, "branch", "-D", branch).Run()
+	})
+
+	readme := testTargetRepoPath + "/README.md"
+	marker := fmt.Sprintf("pushhead new-commit test line %d\n", time.Now().UnixNano())
+	f, err := os.OpenFile(readme, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("opening README: %v", err)
+	}
+	if _, err := f.WriteString(marker); err != nil {
+		f.Close()
+		t.Fatalf("writing README: %v", err)
+	}
+	f.Close()
+	runGit(t, testTargetRepoPath, "add", "README.md")
+	runGit(t, testTargetRepoPath, "commit", "-m", "pushhead new-commit test")
+
+	g := &GhMergeGateOps{RepoPath: testTargetRepoPath, headRef: branch}
+	if err := g.PushHead(); err != nil {
+		t.Fatalf("PushHead: %v", err)
+	}
+
+	out, err := exec.Command("git", "-C", testTargetRepoPath, "fetch", "origin", branch).CombinedOutput()
+	if err != nil {
+		t.Fatalf("git fetch origin %s: %v\n%s", branch, err, out)
+	}
+	showOut, err := exec.Command("git", "-C", testTargetRepoPath, "show", "FETCH_HEAD:README.md").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git show FETCH_HEAD:README.md: %v\n%s", err, showOut)
+	}
+	if !strings.Contains(string(showOut), strings.TrimSpace(marker)) {
+		t.Errorf("origin's README after PushHead = %q, want it to contain marker %q", showOut, strings.TrimSpace(marker))
+	}
+}
+
+// TestPushHeadNoOpWhenAlreadyPushed confirms a branch whose local tip
+// already matches origin -- including after a local rebase that leaves
+// local == remote with nothing new to send -- still returns nil from
+// PushHead (git itself treats a no-op push as success, not an error).
+func TestPushHeadNoOpWhenAlreadyPushed(t *testing.T) {
+	branch := fmt.Sprintf("mergegate-pushhead-noop-test-%d", time.Now().UnixNano())
+	runGit(t, testTargetRepoPath, "checkout", "main")
+	runGit(t, testTargetRepoPath, "checkout", "-b", branch)
+
+	readme := testTargetRepoPath + "/README.md"
+	marker := fmt.Sprintf("pushhead noop test line %d\n", time.Now().UnixNano())
+	f, err := os.OpenFile(readme, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("opening README: %v", err)
+	}
+	if _, err := f.WriteString(marker); err != nil {
+		f.Close()
+		t.Fatalf("writing README: %v", err)
+	}
+	f.Close()
+	runGit(t, testTargetRepoPath, "add", "README.md")
+	runGit(t, testTargetRepoPath, "commit", "-m", "pushhead noop test")
+	runGit(t, testTargetRepoPath, "push", "-u", "origin", branch)
+	t.Cleanup(func() {
+		exec.Command("git", "-C", testTargetRepoPath, "push", "origin", "--delete", branch).Run()
+		exec.Command("git", "-C", testTargetRepoPath, "checkout", "main").Run()
+		exec.Command("git", "-C", testTargetRepoPath, "branch", "-D", branch).Run()
+	})
+
+	// A local rebase against origin's own tip, with nothing new to replay,
+	// leaves local == remote -- the exact state PushHead must treat as a
+	// successful no-op.
+	runGit(t, testTargetRepoPath, "fetch", "origin", branch)
+	runGit(t, testTargetRepoPath, "rebase", "origin/"+branch)
+
+	g := &GhMergeGateOps{RepoPath: testTargetRepoPath, headRef: branch}
+	if err := g.PushHead(); err != nil {
+		t.Fatalf("PushHead on an already-pushed branch: %v", err)
+	}
+}
+
+// TestPushHeadRejectedOnDivergedOrigin confirms a push origin rejects (the
+// local branch doesn't have origin's latest commit in its history) returns
+// an error naming the branch and carrying git's own rejection message, and
+// leaves origin unchanged -- PushHead never force-pushes to paper over the
+// divergence.
+func TestPushHeadRejectedOnDivergedOrigin(t *testing.T) {
+	branch := fmt.Sprintf("mergegate-pushhead-diverged-test-%d", time.Now().UnixNano())
+	runGit(t, testTargetRepoPath, "checkout", "main")
+	runGit(t, testTargetRepoPath, "checkout", "-b", branch)
+	runGit(t, testTargetRepoPath, "push", "-u", "origin", branch)
+	t.Cleanup(func() {
+		exec.Command("git", "-C", testTargetRepoPath, "push", "origin", "--delete", branch).Run()
+		exec.Command("git", "-C", testTargetRepoPath, "checkout", "main").Run()
+		exec.Command("git", "-C", testTargetRepoPath, "branch", "-D", branch).Run()
+	})
+
+	// Diverge origin out from under the local clone: a second, independent
+	// clone of the same bare origin commits and pushes its own change to
+	// branch, without testTargetRepoPath ever fetching it.
+	otherClone := t.TempDir()
+	if out, err := exec.Command("git", "clone", originURL(t), otherClone).CombinedOutput(); err != nil {
+		t.Fatalf("cloning origin into second clone: %v\n%s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", otherClone, "checkout", branch).CombinedOutput(); err != nil {
+		t.Fatalf("checking out %s in second clone: %v\n%s", branch, err, out)
+	}
+	otherMarker := fmt.Sprintf("pushhead diverged test, other clone, line %d\n", time.Now().UnixNano())
+	if err := os.WriteFile(filepath.Join(otherClone, "README.md"), []byte(otherMarker), 0o644); err != nil {
+		t.Fatalf("writing README in second clone: %v", err)
+	}
+	if out, err := exec.Command("git", "-C", otherClone, "add", "README.md").CombinedOutput(); err != nil {
+		t.Fatalf("git add in second clone: %v\n%s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", otherClone, "commit", "-m", "diverging commit from second clone").CombinedOutput(); err != nil {
+		t.Fatalf("git commit in second clone: %v\n%s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", otherClone, "push", "origin", branch).CombinedOutput(); err != nil {
+		t.Fatalf("pushing diverging commit from second clone: %v\n%s", err, out)
+	}
+	divergedSHA, err := exec.Command("git", "-C", otherClone, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("resolving second clone's HEAD: %v", err)
+	}
+
+	// Now testTargetRepoPath, still unaware of that commit, makes its own
+	// local commit and tries to push -- a plain, non-force push of a branch
+	// that doesn't have origin's latest commit in its history.
+	readme := testTargetRepoPath + "/README.md"
+	localMarker := fmt.Sprintf("pushhead diverged test, local clone, line %d\n", time.Now().UnixNano())
+	f, err := os.OpenFile(readme, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("opening README: %v", err)
+	}
+	if _, err := f.WriteString(localMarker); err != nil {
+		f.Close()
+		t.Fatalf("writing README: %v", err)
+	}
+	f.Close()
+	runGit(t, testTargetRepoPath, "add", "README.md")
+	runGit(t, testTargetRepoPath, "commit", "-m", "pushhead diverged test, local commit")
+
+	g := &GhMergeGateOps{RepoPath: testTargetRepoPath, headRef: branch}
+	err = g.PushHead()
+	if err == nil {
+		t.Fatal("PushHead against a diverged origin = nil error, want a rejection error")
+	}
+	if !strings.Contains(err.Error(), branch) {
+		t.Errorf("PushHead error = %q, want it to name branch %q", err, branch)
+	}
+	lowered := strings.ToLower(err.Error())
+	if !strings.Contains(lowered, "reject") && !strings.Contains(lowered, "fetch first") && !strings.Contains(lowered, "non-fast-forward") {
+		t.Errorf("PushHead error = %q, want it to carry git's own rejection message", err)
+	}
+
+	// Origin must still be exactly where the second clone left it -- never
+	// overwritten by the rejected push.
+	fetchOut, err := exec.Command("git", "-C", testTargetRepoPath, "fetch", "origin", branch).CombinedOutput()
+	if err != nil {
+		t.Fatalf("git fetch origin %s: %v\n%s", branch, err, fetchOut)
+	}
+	originSHA, err := exec.Command("git", "-C", testTargetRepoPath, "rev-parse", "FETCH_HEAD").Output()
+	if err != nil {
+		t.Fatalf("resolving origin's FETCH_HEAD: %v", err)
+	}
+	if strings.TrimSpace(string(originSHA)) != strings.TrimSpace(string(divergedSHA)) {
+		t.Errorf("origin's %s after rejected push = %s, want it unchanged at %s", branch, originSHA, divergedSHA)
+	}
+}

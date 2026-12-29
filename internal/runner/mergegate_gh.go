@@ -415,6 +415,25 @@ func (g *GhMergeGateOps) ResumeWithFeedback(text string) error {
 	return err
 }
 
+// PushHead implements MergeGateOps -- a plain `git push` (never --force) of
+// the PR's resolved head branch to origin, so whatever the just-resumed
+// coding session committed is actually what the next round's RunReview/
+// WaitForCI sees. A push with nothing new to send still returns nil (git
+// itself treats that as success); a rejected push (e.g. origin has
+// diverged) returns an error naming the branch and carrying git's own
+// rejection message, same shape as runGitCommand's other callers in this
+// package (see blockpreserve.go's preserveBlockedWork).
+func (g *GhMergeGateOps) PushHead() error {
+	branch, err := g.headBranch()
+	if err != nil {
+		return fmt.Errorf("resolving head branch: %w", err)
+	}
+	if err := runGitCommand(g.RepoPath, "push", "origin", branch); err != nil {
+		return fmt.Errorf("pushing %s: %w", branch, err)
+	}
+	return nil
+}
+
 // AlertRoundLimitHit implements MergeGateOps.
 func (g *GhMergeGateOps) AlertRoundLimitHit() {
 	fmt.Printf("[runner] mergegate: hit round limit (%d) on PR %s without a clean merge\n", MaxMergeGateRounds, g.PRURL)
