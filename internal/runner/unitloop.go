@@ -156,6 +156,32 @@ func buildUnitPrompt(unit notetask.PlanUnit, handoff, copyName string) string {
 	return b.String()
 }
 
+// stderrTailMaxRunesInReason bounds how much of invokeEngine's stderr tail
+// runCodingRound folds into its block reason -- enough of the engine's own
+// error message to be useful without bloating the "- Cause:" line
+// unitLoopBlockerCause renders from it.
+const stderrTailMaxRunesInReason = 300
+
+// summarizeStderrTail collapses s's whitespace (including newlines) down
+// to single spaces and keeps only its last max runes, cutting on a rune
+// boundary. A block reason must never contain a raw newline --
+// notetask.AppendRunnerLog hard-fails on a multi-line Runner Log entry,
+// and blockUnitTask writes the reason there verbatim -- so this always
+// runs before any of invokeEngine's stderr tail is appended to one.
+// Empty or all-whitespace s returns "", letting the caller skip appending
+// anything (today's reason, unchanged, when there's no stderr to show).
+func summarizeStderrTail(s string, max int) string {
+	collapsed := strings.Join(strings.Fields(s), " ")
+	runes := []rune(collapsed)
+	if len(runes) <= max {
+		return collapsed
+	}
+	if max <= 0 {
+		return ""
+	}
+	return string(runes[len(runes)-max:])
+}
+
 // gitRevParse resolves ref to its full SHA in repoPath.
 func gitRevParse(repoPath, ref string) (string, error) {
 	out, err := exec.Command("git", "-C", repoPath, "rev-parse", ref).Output()
@@ -316,7 +342,7 @@ func blockUnitTaskOnErr(deps Deps, job worker.Job, repoCfg config.RepoConfig, br
 // a successful copy read itself fails; the caller only needs to propagate
 // that error up, never build its own alert for those cases.
 func runCodingRound(deps Deps, reporter ActivityReporter, job worker.Job, repoCfg config.RepoConfig, branchName, copyPath, codingEngineName string, codingEng engine.Engine, unitID, prompt, resumeSessionID string) (*notetask.Note, error) {
-	sessionID, _, exitErr := invokeEngine(codingEng, repoCfg.Path, prompt, resumeSessionID, deps.idleTimeout(), reporter)
+	sessionID, stderrTail, exitErr := invokeEngine(codingEng, repoCfg.Path, prompt, resumeSessionID, deps.idleTimeout(), reporter)
 	headSHA, _ := gitRevParse(repoCfg.Path, branchName)
 
 	// Always appends a Runner Log line -- not just bookkeeping, but what
@@ -356,9 +382,18 @@ func runCodingRound(deps Deps, reporter ActivityReporter, job worker.Job, repoCf
 		// (building), per RBG-49's resume rule -- a later
 		// blocker_resolved re-enters the building branch and tries a
 		// fresh coding round.
+		reason := fmt.Sprintf("unit %s: coding engine %s invocation failed: %v", unitID, codingEngineName, exitErr)
+		// RBG-56: exitErr alone (e.g. "exit status 1") never says why --
+		// the engine's own stderr does (e.g. the claude CLI's "unknown
+		// option" message for a prompt that starts with a dash). Folded in
+		// here, not left for stderrTail's caller to find on its own: this
+		// scenario has no crashInfo-style "## stderr tail" section to fall
+		// back on.
+		if tail := summarizeStderrTail(stderrTail, stderrTailMaxRunesInReason); tail != "" {
+			reason = fmt.Sprintf("%s - stderr: %s", reason, tail)
+		}
 		return nil, blockUnitTask(deps, job, repoCfg, branchName, "", ScenarioUnitLoopBlocked,
-			fmt.Sprintf("unit %s: coding engine %s invocation failed: %v", unitID, codingEngineName, exitErr),
-			nil, codingEngineName)
+			reason, nil, codingEngineName)
 	}
 
 	copyAfter, copyErr := readNoteCopy(copyPath)

@@ -33,16 +33,20 @@ func (c *ClaudeEngine) bin_() string {
 // Name implements Engine.
 func (c *ClaudeEngine) Name() string { return "claude" }
 
-// BuildCommand implements Engine -- the exact argv invokeClaude used to
-// build: `-p <prompt> --output-format stream-json --verbose
-// --dangerously-skip-permissions`, plus `--resume <id>` when resuming.
-// claude never lets the caller pre-assign a session ID, so
-// preAssignedSessionID is always "".
+// BuildCommand implements Engine -- the argv invokeClaude used to build:
+// `-p --output-format stream-json --verbose
+// --dangerously-skip-permissions`, plus `--resume <id>` when resuming,
+// then `--` and the prompt as the final argument (RBG-56: a prompt that
+// happens to start with a dash -- e.g. a failed verify command's raw
+// `--- FAIL: ...` output -- must never be read as a flag). claude never
+// lets the caller pre-assign a session ID, so preAssignedSessionID is
+// always "".
 func (c *ClaudeEngine) BuildCommand(dir, prompt, resumeSessionID string) (*exec.Cmd, string) {
-	args := []string{"-p", prompt, "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"}
+	args := []string{"-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"}
 	if resumeSessionID != "" {
 		args = append(args, "--resume", resumeSessionID)
 	}
+	args = append(args, "--", prompt)
 	cmd := exec.Command(c.bin_(), args...)
 	cmd.Dir = dir
 	return cmd, ""
@@ -126,9 +130,10 @@ func looksLikeUsageLimitMessage(s string) bool {
 // BuildReviewCommand implements Engine -- a fresh (no --resume, no vault
 // access) review invocation, `--output-format json` rather than
 // stream-json since it never streams a rate_limit_event line and isn't
-// covered by usage-limit detection (RBG-24, out of scope).
+// covered by usage-limit detection (RBG-24, out of scope). `--` then the
+// prompt as the final argument, same dash-safety reason as BuildCommand.
 func (c *ClaudeEngine) BuildReviewCommand(dir, prompt string) *exec.Cmd {
-	args := []string{"-p", prompt, "--output-format", "json", "--dangerously-skip-permissions"}
+	args := []string{"-p", "--output-format", "json", "--dangerously-skip-permissions", "--", prompt}
 	cmd := exec.Command(c.bin_(), args...)
 	cmd.Dir = dir
 	return cmd

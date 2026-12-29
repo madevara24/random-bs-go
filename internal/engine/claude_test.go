@@ -15,7 +15,7 @@ func TestClaudeBuildCommandFreshArgv(t *testing.T) {
 	if cmd.Dir != "/tmp/repo" {
 		t.Errorf("cmd.Dir = %q, want %q", cmd.Dir, "/tmp/repo")
 	}
-	want := []string{"claude", "-p", "do the thing", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions"}
+	want := []string{"claude", "-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions", "--", "do the thing"}
 	if !equalArgs(cmd.Args, want) {
 		t.Errorf("cmd.Args = %v, want %v", cmd.Args, want)
 	}
@@ -26,7 +26,7 @@ func TestClaudeBuildCommandResumeArgv(t *testing.T) {
 	if preAssigned != "" {
 		t.Errorf("preAssignedSessionID = %q, want \"\"", preAssigned)
 	}
-	want := []string{"/usr/local/bin/claude", "-p", "continue", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions", "--resume", "sess-123"}
+	want := []string{"/usr/local/bin/claude", "-p", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions", "--resume", "sess-123", "--", "continue"}
 	if !equalArgs(cmd.Args, want) {
 		t.Errorf("cmd.Args = %v, want %v", cmd.Args, want)
 	}
@@ -34,12 +34,44 @@ func TestClaudeBuildCommandResumeArgv(t *testing.T) {
 
 func TestClaudeBuildReviewCommandArgv(t *testing.T) {
 	cmd := NewClaude("").BuildReviewCommand("/tmp/repo", "review this")
-	want := []string{"claude", "-p", "review this", "--output-format", "json", "--dangerously-skip-permissions"}
+	want := []string{"claude", "-p", "--output-format", "json", "--dangerously-skip-permissions", "--", "review this"}
 	if !equalArgs(cmd.Args, want) {
 		t.Errorf("cmd.Args = %v, want %v", cmd.Args, want)
 	}
 	if cmd.Dir != "/tmp/repo" {
 		t.Errorf("cmd.Dir = %q, want %q", cmd.Dir, "/tmp/repo")
+	}
+}
+
+// TestClaudeBuildCommandDashPromptIsLastArg pins RBG-56: a prompt that
+// starts with "--- FAIL" (go test's own failure-output prefix, sent
+// verbatim as the next prompt when a unit's verify command fails) must
+// land after a literal "--" so the claude CLI never reads it as a flag.
+func TestClaudeBuildCommandDashPromptIsLastArg(t *testing.T) {
+	prompt := "--- FAIL: TestSomething (0.00s)\nsome output"
+	for _, resumeSessionID := range []string{"", "sess-123"} {
+		cmd, _ := NewClaude("").BuildCommand("/tmp/repo", prompt, resumeSessionID)
+		args := cmd.Args
+		if got := args[len(args)-1]; got != prompt {
+			t.Errorf("resume=%q: last arg = %q, want prompt %q", resumeSessionID, got, prompt)
+		}
+		if got := args[len(args)-2]; got != "--" {
+			t.Errorf("resume=%q: second-to-last arg = %q, want \"--\"", resumeSessionID, got)
+		}
+	}
+}
+
+// TestClaudeBuildReviewCommandDashPromptIsLastArg mirrors
+// TestClaudeBuildCommandDashPromptIsLastArg for the review invocation.
+func TestClaudeBuildReviewCommandDashPromptIsLastArg(t *testing.T) {
+	prompt := "--- FAIL: TestSomething (0.00s)\nsome output"
+	cmd := NewClaude("").BuildReviewCommand("/tmp/repo", prompt)
+	args := cmd.Args
+	if got := args[len(args)-1]; got != prompt {
+		t.Errorf("last arg = %q, want prompt %q", got, prompt)
+	}
+	if got := args[len(args)-2]; got != "--" {
+		t.Errorf("second-to-last arg = %q, want \"--\"", got)
 	}
 }
 
