@@ -27,6 +27,7 @@ type fakeMergeGateOps struct {
 
 	reviewCalls   []int
 	resumeCalls   []string
+	pushCalls     int
 	mergeCalls    int
 	roundLimitHit int
 	prStateCalls  int
@@ -70,6 +71,11 @@ func (f *fakeMergeGateOps) Merge() error {
 
 func (f *fakeMergeGateOps) ResumeWithFeedback(text string) error {
 	f.resumeCalls = append(f.resumeCalls, text)
+	return nil
+}
+
+func (f *fakeMergeGateOps) PushHead() error {
+	f.pushCalls++
 	return nil
 }
 
@@ -141,6 +147,7 @@ type flakyCIOps struct {
 	ciCallCount  int
 	reviewRounds int
 	resumeCalls  []string
+	pushCalls    int
 	mergeCalls   int
 }
 
@@ -158,6 +165,10 @@ func (f *flakyCIOps) WaitForCI() (string, string, error) {
 func (f *flakyCIOps) Merge() error { f.mergeCalls++; return nil }
 func (f *flakyCIOps) ResumeWithFeedback(text string) error {
 	f.resumeCalls = append(f.resumeCalls, text)
+	return nil
+}
+func (f *flakyCIOps) PushHead() error {
+	f.pushCalls++
 	return nil
 }
 func (f *flakyCIOps) AlertRoundLimitHit()      {}
