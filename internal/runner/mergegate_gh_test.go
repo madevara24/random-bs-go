@@ -137,15 +137,21 @@ func TestRealReviewInvocation(t *testing.T) {
 	})
 }
 
-// writeFakeGh writes an executable fake `gh` script that answers the three
-// `gh pr view` shapes RunReview needs (headRefName, body, comments) plus a
-// no-op `gh pr comment`, without ever touching a real GitHub repo --
-// headBranch and prBody are baked in directly rather than keyed off the PR
-// URL, since this test only ever asks about one PR.
-func writeFakeGh(t *testing.T, path, headBranch, prBody string) {
+// writeFakeGh writes an executable fake `gh` script that answers the four
+// `gh pr view` shapes RunReview needs (headRefOid, headRefName, body,
+// comments) plus a no-op `gh pr comment`, without ever touching a real
+// GitHub repo -- headBranch, headOid and prBody are baked in directly
+// rather than keyed off the PR URL, since this test only ever asks about
+// one PR. headOid must equal whatever the test's own local branch head
+// actually is (origin's head, post-push), or RunReview's own headRefOid
+// mismatch check (see verifiedReviewCommit) rejects every call.
+func writeFakeGh(t *testing.T, path, headBranch, headOid, prBody string) {
 	t.Helper()
 	script := fmt.Sprintf(`#!/bin/sh
 case "$*" in
+  *"headRefOid"*)
+    echo %q
+    ;;
   *"headRefName"*)
     echo %q
     ;;
@@ -163,10 +169,23 @@ case "$*" in
     exit 1
     ;;
 esac
-`, headBranch, prBody)
+`, headOid, headBranch, prBody)
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatalf("writing fake gh script: %v", err)
 	}
+}
+
+// resolveLocalHead resolves ref's current commit SHA in testTargetRepoPath
+// -- used to tell writeFakeGh what headRefOid to answer with so RunReview's
+// mismatch check passes for tests that aren't themselves testing the
+// mismatch case.
+func resolveLocalHead(t *testing.T, ref string) string {
+	t.Helper()
+	out, err := exec.Command("git", "-C", testTargetRepoPath, "rev-parse", ref).Output()
+	if err != nil {
+		t.Fatalf("resolving local head for %s: %v", ref, err)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // writeFakeClaudeApprove writes an executable fake `claude` script that
@@ -220,7 +239,7 @@ func TestRunReviewResolvesHeadBranchFromPRURL(t *testing.T) {
 	})
 
 	binDir := t.TempDir()
-	writeFakeGh(t, filepath.Join(binDir, "gh"), branch, "fake PR body")
+	writeFakeGh(t, filepath.Join(binDir, "gh"), branch, resolveLocalHead(t, branch), "fake PR body")
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	claudeScript := filepath.Join(binDir, "fake-claude-approve.sh")
@@ -263,7 +282,7 @@ func TestGhMergeGateOpsRunReviewAndResumeUseDistinctEngines(t *testing.T) {
 	})
 
 	binDir := t.TempDir()
-	writeFakeGh(t, filepath.Join(binDir, "gh"), branch, "fake PR body")
+	writeFakeGh(t, filepath.Join(binDir, "gh"), branch, resolveLocalHead(t, branch), "fake PR body")
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	logPath := filepath.Join(binDir, "calls.log")
@@ -372,7 +391,7 @@ func TestMergeGatePromptUnchangedWhenNotIntegration(t *testing.T) {
 	})
 
 	binDir := t.TempDir()
-	writeFakeGh(t, filepath.Join(binDir, "gh"), branch, "fake PR body")
+	writeFakeGh(t, filepath.Join(binDir, "gh"), branch, resolveLocalHead(t, branch), "fake PR body")
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	capturedPath := filepath.Join(binDir, "captured-prompt.txt")
@@ -431,7 +450,7 @@ func TestIntegrationFeedbackResumesLastUnit(t *testing.T) {
 	})
 
 	binDir := t.TempDir()
-	writeFakeGh(t, filepath.Join(binDir, "gh"), branch, "fake PR body")
+	writeFakeGh(t, filepath.Join(binDir, "gh"), branch, resolveLocalHead(t, branch), "fake PR body")
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	reviewScript := filepath.Join(binDir, "fake-review-concerns.sh")
@@ -664,5 +683,165 @@ func TestPushHeadRejectedOnDivergedOrigin(t *testing.T) {
 	}
 	if strings.TrimSpace(string(originSHA)) != strings.TrimSpace(string(divergedSHA)) {
 		t.Errorf("origin's %s after rejected push = %s, want it unchanged at %s", branch, originSHA, divergedSHA)
+	}
+}
+
+// TestRunReviewRejectsHeadMismatch confirms RunReview refuses to review at
+// all when the local clone's fetched head for the branch disagrees with
+// what GitHub reports as the PR's headRefOid -- the exact MNP-5 precondition
+// (a fix committed but never pushed) -- and that its error names both short
+// SHAs. A fake review engine records whether it was ever invoked at all, so
+// the test also confirms the mismatch is caught before any review spend.
+func TestRunReviewRejectsHeadMismatch(t *testing.T) {
+	branch := fmt.Sprintf("mergegate-mismatch-test-%d", time.Now().UnixNano())
+	runGit(t, testTargetRepoPath, "checkout", "main")
+	runGit(t, testTargetRepoPath, "checkout", "-b", branch)
+	runGit(t, testTargetRepoPath, "push", "-u", "origin", branch)
+	t.Cleanup(func() {
+		exec.Command("git", "-C", testTargetRepoPath, "push", "origin", "--delete", branch).Run()
+		exec.Command("git", "-C", testTargetRepoPath, "checkout", "main").Run()
+		exec.Command("git", "-C", testTargetRepoPath, "branch", "-D", branch).Run()
+	})
+
+	binDir := t.TempDir()
+	// Deliberately wrong headRefOid -- GitHub's view of the PR's head
+	// disagrees with what's actually on origin for this branch.
+	const wrongOid = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+	writeFakeGh(t, filepath.Join(binDir, "gh"), branch, wrongOid, "fake PR body")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	markerPath := filepath.Join(binDir, "review-invoked.marker")
+	claudeScript := filepath.Join(binDir, "fake-claude-marker.sh")
+	script := "#!/bin/sh\ntouch " + markerPath + "\n" + `echo '{"result":"VERDICT: APPROVE"}'` + "\n"
+	if err := os.WriteFile(claudeScript, []byte(script), 0o755); err != nil {
+		t.Fatalf("writing fake claude script: %v", err)
+	}
+
+	g := &GhMergeGateOps{
+		RepoPath:      testTargetRepoPath,
+		PRURL:         "https://github.com/fake-owner/fake-repo/pull/42",
+		DefaultBranch: "main",
+		ReviewEngine:  engine.NewClaude(claudeScript),
+	}
+
+	_, _, err := g.RunReview(0)
+	if err == nil {
+		t.Fatal("RunReview with mismatched head = nil error, want a mismatch error")
+	}
+
+	localHead := resolveLocalHead(t, branch)
+	wantLocalShort := localHead[:7]
+	if !strings.Contains(err.Error(), wantLocalShort) {
+		t.Errorf("RunReview error = %q, want it to name the local short SHA %q", err, wantLocalShort)
+	}
+	if !strings.Contains(err.Error(), wrongOid[:7]) {
+		t.Errorf("RunReview error = %q, want it to name the PR's short SHA %q", err, wrongOid[:7])
+	}
+
+	if _, err := os.Stat(markerPath); err == nil {
+		t.Error("review engine was invoked despite a head mismatch, want it never started")
+	}
+}
+
+// TestWaitForCIIgnoresOlderCommitRun confirms WaitForCI keeps polling past
+// a completed, successful run for an older commit on the branch, and only
+// resolves once a run for the reviewed commit itself completes -- the exact
+// MNP-5 hazard (the newest run at check time belongs to the commit before a
+// just-pushed fix). No real git/gh state is needed: WaitForCI itself never
+// touches git, only `gh run list`, so RepoPath only needs a real
+// .github/workflows file for hasCIWorkflows to return true, and headRef/
+// reviewedSHA are set directly rather than resolved through RunReview.
+func TestWaitForCIIgnoresOlderCommitRun(t *testing.T) {
+	repoPath := t.TempDir()
+	workflowsDir := filepath.Join(repoPath, ".github", "workflows")
+	if err := os.MkdirAll(workflowsDir, 0o755); err != nil {
+		t.Fatalf("creating .github/workflows: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workflowsDir, "ci.yml"), []byte("name: ci\n"), 0o644); err != nil {
+		t.Fatalf("writing fake workflow file: %v", err)
+	}
+
+	const oldSHA = "1111111111111111111111111111111111111"
+	const reviewedSHA = "2222222222222222222222222222222222222"
+
+	binDir := t.TempDir()
+	counterPath := filepath.Join(binDir, "run-list-calls")
+	ghScript := filepath.Join(binDir, "gh")
+	script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  *"run list"*)
+    n=$(cat %[1]q 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > %[1]q
+    if [ "$n" -lt 2 ]; then
+      echo '[{"databaseId":1,"status":"completed","conclusion":"success","headSha":"%[2]s"},{"databaseId":2,"status":"in_progress","conclusion":"","headSha":"%[3]s"}]'
+    else
+      echo '[{"databaseId":1,"status":"completed","conclusion":"success","headSha":"%[2]s"},{"databaseId":2,"status":"completed","conclusion":"success","headSha":"%[3]s"}]'
+    fi
+    ;;
+  *)
+    echo "fake gh: unexpected invocation: $*" >&2
+    exit 1
+    ;;
+esac
+`, counterPath, oldSHA, reviewedSHA)
+	if err := os.WriteFile(ghScript, []byte(script), 0o755); err != nil {
+		t.Fatalf("writing fake gh script: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	g := &GhMergeGateOps{RepoPath: repoPath, PRURL: "https://github.com/fake-owner/fake-repo/pull/42"}
+	g.headRef = "mergegate-waitforci-test-branch"
+	g.reviewedSHA = reviewedSHA
+
+	conclusion, log, err := g.WaitForCI()
+	if err != nil {
+		t.Fatalf("WaitForCI: %v", err)
+	}
+	if conclusion != "success" {
+		t.Errorf("conclusion = %q, want %q", conclusion, "success")
+	}
+	if log != "" {
+		t.Errorf("log = %q, want empty", log)
+	}
+
+	calls, err := os.ReadFile(counterPath)
+	if err != nil {
+		t.Fatalf("reading run-list call counter: %v", err)
+	}
+	if strings.TrimSpace(string(calls)) == "1" {
+		t.Error("WaitForCI resolved on the first gh run list call, want it to have polled past the older commit's successful run")
+	}
+}
+
+// TestMergeUsesMatchHeadCommit confirms Merge's `gh pr merge` invocation
+// carries `--match-head-commit <reviewedSHA>`, using whatever SHA RunReview
+// last recorded -- so GitHub itself refuses the merge if the PR's head
+// moved again after the last review, rather than merging whatever commit
+// happens to be there when Merge is called.
+func TestMergeUsesMatchHeadCommit(t *testing.T) {
+	binDir := t.TempDir()
+	logPath := filepath.Join(binDir, "merge-args.log")
+	ghScript := filepath.Join(binDir, "gh")
+	script := "#!/bin/sh\necho \"$@\" >> " + logPath + "\nexit 0\n"
+	if err := os.WriteFile(ghScript, []byte(script), 0o755); err != nil {
+		t.Fatalf("writing fake gh script: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	const reviewedSHA = "3333333333333333333333333333333333333"
+	g := &GhMergeGateOps{PRURL: "https://github.com/fake-owner/fake-repo/pull/42"}
+	g.reviewedSHA = reviewedSHA
+
+	if err := g.Merge(); err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+
+	logData, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("reading merge args log: %v", err)
+	}
+	if !strings.Contains(string(logData), "--match-head-commit "+reviewedSHA) {
+		t.Errorf("gh pr merge args = %q, want them to include %q", logData, "--match-head-commit "+reviewedSHA)
 	}
 }

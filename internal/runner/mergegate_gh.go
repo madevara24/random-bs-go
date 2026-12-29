@@ -70,6 +70,14 @@ type GhMergeGateOps struct {
 	// git ref is required (gh run list --branch, gitDiff), since PRURL
 	// itself isn't a ref git or the Actions API understands.
 	headRef string
+
+	// reviewedSHA is the commit RunReview most recently confirmed matches
+	// both origin/<branch> and the PR's own headRefOid -- overwritten each
+	// round. WaitForCI only counts a `gh run list` row whose headSha equals
+	// this, and Merge passes it to `--match-head-commit`, so CI and the
+	// actual merge are always pinned to the exact commit that was reviewed,
+	// never a newer or older one GitHub happens to report first.
+	reviewedSHA string
 }
 
 func (g *GhMergeGateOps) reviewTimeout() time.Duration {
@@ -119,18 +127,71 @@ func (g *GhMergeGateOps) headBranch() (string, error) {
 	return g.headRef, nil
 }
 
+// verifiedReviewCommit fetches origin/<branch> fresh and returns its local
+// head commit, but only once that commit matches the PR's own headRefOid
+// per GitHub. The two can disagree when a resumed coding session committed
+// a fix without pushing it (see unitCompletionContract -- unit sessions
+// never push themselves) and PushHead's own push attempt was skipped or
+// failed in a way that didn't stop the loop; reviewing (and later merging)
+// whatever the mismatch leaves behind would mean the gate never actually
+// looked at the commit GitHub thinks is the PR's head, or vice versa.
+func (g *GhMergeGateOps) verifiedReviewCommit(branch string) (string, error) {
+	fetchOut, err := exec.Command("git", "-C", g.RepoPath, "fetch", "origin", branch).CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("git fetch origin %s: %w\n%s", branch, err, fetchOut)
+	}
+	headOut, err := exec.Command("git", "-C", g.RepoPath, "rev-parse", "FETCH_HEAD").CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse FETCH_HEAD (branch %s): %w\n%s", branch, err, headOut)
+	}
+	localHead := strings.TrimSpace(string(headOut))
+
+	oidOut, err := g.runGh("pr", "view", g.PRURL, "--json", "headRefOid", "--jq", ".headRefOid")
+	if err != nil {
+		return "", fmt.Errorf("fetching PR head SHA: %w", err)
+	}
+	prHead := strings.TrimSpace(oidOut)
+
+	if localHead != prHead {
+		return "", fmt.Errorf("local head %s does not match PR head %s -- review not started", shortSHA(localHead), shortSHA(prHead))
+	}
+	return localHead, nil
+}
+
+// shortSHA mirrors git's own default abbreviation length, used only for
+// human-readable error text -- never for comparison, which always uses the
+// full SHA.
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
 // RunReview implements MergeGateOps -- fetches the PR body, current diff,
 // and (round 2+) the existing comment thread fresh on every call, so a
 // later round genuinely sees whatever an earlier round's resumed coding
 // session pushed, not a stale pre-fix snapshot.
 func (g *GhMergeGateOps) RunReview(round int) (ReviewVerdict, string, error) {
-	prBody, err := fetchPRBody(g.RepoPath, g.PRURL)
-	if err != nil {
-		return "", "", fmt.Errorf("fetching PR body: %w", err)
-	}
 	branch, err := g.headBranch()
 	if err != nil {
 		return "", "", fmt.Errorf("resolving head branch: %w", err)
+	}
+
+	// Pin down exactly which commit this round reviews, and confirm GitHub
+	// agrees that's actually the PR's head, before spending anything on the
+	// review itself -- see RBG-57's MNP-5 incident, where a fix that never
+	// got pushed meant the local clone and GitHub's headRefOid disagreed,
+	// and the gate went on to approve/merge a commit it never looked at.
+	reviewedSHA, err := g.verifiedReviewCommit(branch)
+	if err != nil {
+		return "", "", err
+	}
+	g.reviewedSHA = reviewedSHA
+
+	prBody, err := fetchPRBody(g.RepoPath, g.PRURL)
+	if err != nil {
+		return "", "", fmt.Errorf("fetching PR body: %w", err)
 	}
 
 	var verdict ReviewVerdict
@@ -320,11 +381,14 @@ func parseReviewVerdict(text string) (ReviewVerdict, string) {
 	return VerdictConcerns, feedback
 }
 
-// ciRun is the subset of `gh run list`'s JSON this package needs.
+// ciRun is the subset of `gh run list`'s JSON this package needs. HeadSHA
+// is what lets WaitForCI tell a run for the reviewed commit apart from a
+// run for whatever commit preceded it on the same branch.
 type ciRun struct {
 	DatabaseID int64  `json:"databaseId"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
+	HeadSHA    string `json:"headSha"`
 }
 
 // hasCIWorkflows reports whether the local clone at repoPath has any
@@ -340,11 +404,23 @@ func hasCIWorkflows(repoPath string) bool {
 	return false
 }
 
+// ciRunListLimit is how many recent runs on the branch WaitForCI asks `gh
+// run list` for -- enough that the reviewed commit's own run is still in
+// the list even if GitHub reports a newer or older commit's run first
+// (e.g. the window right after a push where the previous commit's run is
+// still the most recent to finish).
+const ciRunListLimit = 10
+
 // WaitForCI implements MergeGateOps -- polls `gh run list` (Actions API)
-// for the branch's latest run until it completes. Never uses
-// `gh pr checks --watch` (the Checks API): confirmed structurally broken
-// (403 Resource not accessible), not flaky, per the bash design's own
-// hard-won finding.
+// for a run matching the commit RunReview most recently confirmed as
+// reviewed, until that run completes. Never uses `gh pr checks --watch`
+// (the Checks API): confirmed structurally broken (403 Resource not
+// accessible), not flaky, per the bash design's own hard-won finding.
+//
+// A completed, successful run for any other commit on the branch is
+// ignored -- see RBG-57's MNP-5 incident, where the newest run at review
+// time belonged to the commit before a just-pushed fix, and would have
+// looked like a green light for a commit nobody reviewed.
 //
 // If the repo has no workflow files at all, there's nothing CI will ever
 // report -- return success immediately instead of polling for 30 minutes.
@@ -358,7 +434,7 @@ func (g *GhMergeGateOps) WaitForCI() (string, string, error) {
 	}
 	deadline := time.Now().Add(30 * time.Minute)
 	for {
-		out, err := g.runGh("run", "list", "--branch", branch, "--json", "databaseId,status,conclusion", "--limit", "1")
+		out, err := g.runGh("run", "list", "--branch", branch, "--json", "databaseId,status,conclusion,headSha", "--limit", fmt.Sprintf("%d", ciRunListLimit))
 		if err != nil {
 			return "", "", fmt.Errorf("gh run list: %w", err)
 		}
@@ -366,17 +442,18 @@ func (g *GhMergeGateOps) WaitForCI() (string, string, error) {
 		if err := json.Unmarshal([]byte(out), &runs); err != nil {
 			return "", "", fmt.Errorf("parsing gh run list output: %w\n%s", err, out)
 		}
-		if len(runs) == 0 {
-			if time.Now().After(deadline) {
-				return "", "", fmt.Errorf("no CI run ever appeared for branch %s within the wait window", branch)
+
+		var run *ciRun
+		for i := range runs {
+			if runs[i].HeadSHA == g.reviewedSHA {
+				run = &runs[i]
+				break
 			}
-			time.Sleep(10 * time.Second)
-			continue
 		}
-		run := runs[0]
-		if run.Status != "completed" {
+
+		if run == nil || run.Status != "completed" {
 			if time.Now().After(deadline) {
-				return "", "", fmt.Errorf("CI run %d for branch %s did not complete within the wait window", run.DatabaseID, branch)
+				return "", "", fmt.Errorf("no completed CI run for reviewed commit %s on branch %s within the wait window", shortSHA(g.reviewedSHA), branch)
 			}
 			time.Sleep(10 * time.Second)
 			continue
@@ -389,9 +466,12 @@ func (g *GhMergeGateOps) WaitForCI() (string, string, error) {
 	}
 }
 
-// Merge implements MergeGateOps.
+// Merge implements MergeGateOps -- --match-head-commit pins the merge to
+// the exact commit RunReview last confirmed was reviewed, so GitHub itself
+// refuses the merge if the PR's head moved again after that (e.g. another
+// push landed between the last review and this call).
 func (g *GhMergeGateOps) Merge() error {
-	_, err := g.runGh("pr", "merge", g.PRURL, "--squash")
+	_, err := g.runGh("pr", "merge", g.PRURL, "--squash", "--match-head-commit", g.reviewedSHA)
 	return err
 }
 
