@@ -173,6 +173,62 @@ func (f *fakeUnitFailingCodingEngine) ParseReviewAnswer(stdout []byte) (string, 
 
 func (f *fakeUnitFailingCodingEngine) StartupTimeout() time.Duration { return 0 }
 
+// fakeUnitFailingCodingEngineWithStderr simulates a coding invocation that
+// exits non-zero after writing multi-line stderr -- RBG-56's MNP-2 case,
+// where the claude CLI read a prompt starting with "--- FAIL" as a flag
+// and printed a multi-line usage error before exiting 1.
+type fakeUnitFailingCodingEngineWithStderr struct{}
+
+func (f *fakeUnitFailingCodingEngineWithStderr) Name() string { return "fake-unit-coding-crash-stderr" }
+
+func (f *fakeUnitFailingCodingEngineWithStderr) BuildCommand(dir, prompt, resumeSessionID string) (*exec.Cmd, string) {
+	return exec.Command("sh", "-c", "echo 'error: unknown option' 1>&2; echo 'second line of stderr' 1>&2; exit 1"), ""
+}
+
+func (f *fakeUnitFailingCodingEngineWithStderr) ParseLine(line string, state *engine.RunState) {}
+
+func (f *fakeUnitFailingCodingEngineWithStderr) ClassifyExit(waitErr error, stderrTail string, state engine.RunState) error {
+	return waitErr
+}
+
+func (f *fakeUnitFailingCodingEngineWithStderr) BuildReviewCommand(dir, prompt string) *exec.Cmd {
+	return exec.Command("true")
+}
+
+func (f *fakeUnitFailingCodingEngineWithStderr) ParseReviewAnswer(stdout []byte) (string, error) {
+	return "", nil
+}
+
+func (f *fakeUnitFailingCodingEngineWithStderr) StartupTimeout() time.Duration { return 0 }
+
+// fakeUnitUsageLimitCodingEngine simulates a coding invocation that hits
+// its usage limit -- ClassifyExit always reports engine.UsageLimitError
+// regardless of the underlying process's own exit, same pattern as
+// planner_test.go's fakeUsageLimitPlannerEngine.
+type fakeUnitUsageLimitCodingEngine struct{}
+
+func (f *fakeUnitUsageLimitCodingEngine) Name() string { return "fake-unit-coding-usagelimit" }
+
+func (f *fakeUnitUsageLimitCodingEngine) BuildCommand(dir, prompt, resumeSessionID string) (*exec.Cmd, string) {
+	return exec.Command("true"), ""
+}
+
+func (f *fakeUnitUsageLimitCodingEngine) ParseLine(line string, state *engine.RunState) {}
+
+func (f *fakeUnitUsageLimitCodingEngine) ClassifyExit(waitErr error, stderrTail string, state engine.RunState) error {
+	return &engine.UsageLimitError{}
+}
+
+func (f *fakeUnitUsageLimitCodingEngine) BuildReviewCommand(dir, prompt string) *exec.Cmd {
+	return exec.Command("true")
+}
+
+func (f *fakeUnitUsageLimitCodingEngine) ParseReviewAnswer(stdout []byte) (string, error) {
+	return "", nil
+}
+
+func (f *fakeUnitUsageLimitCodingEngine) StartupTimeout() time.Duration { return 0 }
+
 // fakeUnitFailingReviewEngine simulates a review invocation that exits
 // non-zero (the review CLI itself crashed, exactly as the Claude review of
 // RBG-48's unit U2 did live on 2026-11-07) -- distinct from
@@ -611,6 +667,105 @@ func TestUnitCodingErrorBlocks(t *testing.T) {
 	if gotAlert.PreserveErr != "" {
 		t.Errorf("PreserveErr = %q, want the branch's work to have been preserved cleanly", gotAlert.PreserveErr)
 	}
+
+	// RBG-56: fakeUnitFailingCodingEngine's underlying process ("false")
+	// never writes any stderr, so the reason must stay exactly today's
+	// text, with no "- stderr:" suffix appended.
+	wantReason := fmt.Sprintf("unit U1: coding engine %s invocation failed: exit status 1", codingEng.Name())
+	if gotAlert.ExitErrText != wantReason {
+		t.Errorf("ExitErrText = %q, want %q (empty stderr must leave the reason unchanged)", gotAlert.ExitErrText, wantReason)
+	}
+}
+
+// TestUnitCodingErrorReasonIncludesStderrTail is RBG-56's fix for the live
+// MNP-2 incident: a coding invocation that fails with the claude CLI's own
+// multi-line stderr (e.g. "error: unknown option '--- FAIL: ...'" for a
+// prompt that starts with a dash) must fold that text into the block
+// reason, not just the bare exit status -- collapsed to one line so
+// notetask.AppendRunnerLog never sees an embedded newline, and bounded so
+// it can't blow up the reason's length.
+func TestUnitCodingErrorReasonIncludesStderrTail(t *testing.T) {
+	testvault.SkipIfAbsent(t)
+	t.Cleanup(testvault.Lock(t))
+
+	run := fmt.Sprintf("%d", time.Now().UnixNano())
+	slug := "unitloop-codingerr-stderr-" + run
+
+	units := []notetask.UnitState{{ID: "U1", Status: notetask.UnitStatusPending}}
+	v, relPath := seedUnitLoopNote(t, slug, oneUnitPlan, units, "U1")
+	branchName, _ := setupUnitLoopBranch(t, slug)
+
+	codingEng := &fakeUnitFailingCodingEngineWithStderr{}
+	reviewEng := &fakeUnitReviewEngine{verdicts: []string{"VERDICT: APPROVE\n\nunused."}}
+
+	var gotAlert *AlertPayload
+	deps := Deps{
+		Vault: v,
+		Repos: map[string]config.RepoConfig{unitLoopTestRepoKey: unitLoopRepoCfg()},
+		OnBlocked: func(j worker.Job, payload AlertPayload) {
+			gotAlert = &payload
+		},
+	}
+	job := worker.Job{NotePath: relPath, Repo: unitLoopTestRepoKey, Slug: slug}
+
+	if err := runUnitLoop(deps, noopReporter{}, job, unitLoopRepoCfg(), branchName, codingEng, reviewEng); err == nil {
+		t.Fatal("runUnitLoop returned nil error, want an error after the coding invocation failed")
+	}
+	if gotAlert == nil {
+		t.Fatal("OnBlocked was never called")
+	}
+
+	reason := gotAlert.ExitErrText
+	if strings.Contains(reason, "\n") {
+		t.Errorf("ExitErrText = %q, contains a newline, want a single line", reason)
+	}
+	if !strings.Contains(reason, "error: unknown option") || !strings.Contains(reason, "second line of stderr") {
+		t.Errorf("ExitErrText = %q, want it to contain the engine's own stderr text", reason)
+	}
+	if runes := []rune(reason); len(runes) > len("unit U1: coding engine fake-unit-coding-crash-stderr invocation failed: exit status 1 - stderr: ")+stderrTailMaxRunesInReason {
+		t.Errorf("ExitErrText = %q (%d runes), exceeds the stderr-tail cap of %d runes plus the fixed prefix", reason, len(runes), stderrTailMaxRunesInReason)
+	}
+}
+
+// TestUnitCodingUsageLimitReasonUnchanged pins RBG-56's compatibility
+// requirement: a coding invocation that hits its usage limit must keep
+// today's fixed reason text -- the stderr-tail change only touches the
+// plain-invocation-failure branch, never the usage-limit one.
+func TestUnitCodingUsageLimitReasonUnchanged(t *testing.T) {
+	testvault.SkipIfAbsent(t)
+	t.Cleanup(testvault.Lock(t))
+
+	run := fmt.Sprintf("%d", time.Now().UnixNano())
+	slug := "unitloop-codingerr-usagelimit-" + run
+
+	units := []notetask.UnitState{{ID: "U1", Status: notetask.UnitStatusPending}}
+	v, relPath := seedUnitLoopNote(t, slug, oneUnitPlan, units, "U1")
+	branchName, _ := setupUnitLoopBranch(t, slug)
+
+	codingEng := &fakeUnitUsageLimitCodingEngine{}
+	reviewEng := &fakeUnitReviewEngine{verdicts: []string{"VERDICT: APPROVE\n\nunused."}}
+
+	var gotAlert *AlertPayload
+	deps := Deps{
+		Vault: v,
+		Repos: map[string]config.RepoConfig{unitLoopTestRepoKey: unitLoopRepoCfg()},
+		OnBlocked: func(j worker.Job, payload AlertPayload) {
+			gotAlert = &payload
+		},
+	}
+	job := worker.Job{NotePath: relPath, Repo: unitLoopTestRepoKey, Slug: slug}
+
+	if err := runUnitLoop(deps, noopReporter{}, job, unitLoopRepoCfg(), branchName, codingEng, reviewEng); err == nil {
+		t.Fatal("runUnitLoop returned nil error, want an error after the coding invocation hit its usage limit")
+	}
+	if gotAlert == nil {
+		t.Fatal("OnBlocked was never called")
+	}
+
+	wantReason := fmt.Sprintf("unit U1: coding engine %s hit its usage limit", codingEng.Name())
+	if gotAlert.ExitErrText != wantReason {
+		t.Errorf("ExitErrText = %q, want %q (usage-limit reason must stay unchanged)", gotAlert.ExitErrText, wantReason)
+	}
 }
 
 // TestUnitReviewErrorBlocks is RBG-49's fix for the exact failure seen live
@@ -966,5 +1121,38 @@ func TestBlockUnitTaskOpensBlocker(t *testing.T) {
 			}
 			assertNumberedBlocker(t, v, relPath, gotAlert, tc.wantCause, tc.wantInDiscord)
 		})
+	}
+}
+
+// TestSummarizeStderrTail exercises the helper runCodingRound uses to fold
+// invokeEngine's stderr tail into a block reason directly -- whitespace
+// collapsing, the rune cap, and that cutting at the cap never splits a
+// multi-byte rune, independent of the slower runUnitLoop-level tests above.
+func TestSummarizeStderrTail(t *testing.T) {
+	if got := summarizeStderrTail("", 300); got != "" {
+		t.Errorf("empty input: got %q, want \"\"", got)
+	}
+	if got := summarizeStderrTail("   \n\t  ", 300); got != "" {
+		t.Errorf("all-whitespace input: got %q, want \"\"", got)
+	}
+	if got := summarizeStderrTail("line one\nline two\n\nline three", 300); got != "line one line two line three" {
+		t.Errorf("whitespace collapsing: got %q, want %q", got, "line one line two line three")
+	}
+
+	long := strings.Repeat("é", 400) // multi-byte rune throughout, deliberately
+	got := summarizeStderrTail(long, 300)
+	gotRunes := []rune(got)
+	if len(gotRunes) != 300 {
+		t.Fatalf("len([]rune(got)) = %d, want 300", len(gotRunes))
+	}
+	if !strings.Contains(got, "é") || strings.ContainsRune(got, '�') {
+		t.Errorf("got %q, want only intact 'é' runes (no mangled/replacement characters from a mid-rune cut)", got)
+	}
+
+	// "the end of that text": the cap keeps the tail, not the head.
+	mixed := strings.Repeat("a", 310) + "TAIL"
+	got = summarizeStderrTail(mixed, 300)
+	if !strings.HasSuffix(got, "TAIL") {
+		t.Errorf("got %q, want it to end with %q (cap keeps the end of the text)", got, "TAIL")
 	}
 }

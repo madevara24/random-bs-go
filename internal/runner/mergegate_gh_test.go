@@ -341,7 +341,7 @@ func TestIntegrationPromptHasNoFullDiff(t *testing.T) {
 // buildReviewPrompt's own output for the same inputs -- the Compatibility
 // section's requirement that a single-session task's review prompt never
 // changed. A fake claude script captures the exact prompt text RunReview
-// handed the review engine (via its own `-p <prompt>` argument) and
+// handed the review engine (via its own final `-- <prompt>` argument) and
 // compares it against calling buildReviewPrompt directly with the same
 // prBody/diff/priorComments.
 func TestMergeGatePromptUnchangedWhenNotIntegration(t *testing.T) {
@@ -377,7 +377,7 @@ func TestMergeGatePromptUnchangedWhenNotIntegration(t *testing.T) {
 
 	capturedPath := filepath.Join(binDir, "captured-prompt.txt")
 	claudeScript := filepath.Join(binDir, "fake-claude-capture.sh")
-	script := "#!/bin/sh\nprintf '%s' \"$2\" > " + capturedPath + "\n" + `echo '{"result":"VERDICT: APPROVE"}'` + "\n"
+	script := "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\nprintf '%s' \"$last\" > " + capturedPath + "\n" + `echo '{"result":"VERDICT: APPROVE"}'` + "\n"
 	if err := os.WriteFile(claudeScript, []byte(script), 0o755); err != nil {
 		t.Fatalf("writing fake claude script: %v", err)
 	}
