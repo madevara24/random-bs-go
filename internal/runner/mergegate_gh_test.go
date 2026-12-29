@@ -845,3 +845,187 @@ func TestMergeUsesMatchHeadCommit(t *testing.T) {
 		t.Errorf("gh pr merge args = %q, want them to include %q", logData, "--match-head-commit "+reviewedSHA)
 	}
 }
+
+// TestMergeGateLoopPushesReviewedFixBeforeMerge is RBG-57's MNP-5 regression
+// test, driving the real RunMergeGateLoop (not a single GhMergeGateOps
+// method) end to end: round 0's review returns CONCERNS; the resumed fake
+// coding engine commits a fix locally but never pushes it (mirroring
+// unitCompletionContract's unit sessions, which never push); PushHead
+// (called by the loop itself, not this test) lands that commit on origin;
+// round 1's RunReview re-fetches origin and finds its local head matches
+// the PR's headRefOid again; a fake `gh run list` reports both the pre-fix
+// commit's own completed, successful run (exactly like MNP-5's "GitHub
+// still had the old head, with a green CI run") and the post-fix commit's
+// -- WaitForCI must pick the latter; and the captured `gh pr merge`
+// invocation's --match-head-commit is the post-fix SHA, never the pre-fix
+// one. That's the actual bug: an approval merging a commit nobody reviewed.
+func TestMergeGateLoopPushesReviewedFixBeforeMerge(t *testing.T) {
+	branch := fmt.Sprintf("mergegate-mnp5-test-%d", time.Now().UnixNano())
+	runGit(t, testTargetRepoPath, "checkout", "main")
+	runGit(t, testTargetRepoPath, "checkout", "-b", branch)
+
+	readme := testTargetRepoPath + "/README.md"
+	marker := fmt.Sprintf("mnp5 pre-fix line %d\n", time.Now().UnixNano())
+	f, err := os.OpenFile(readme, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("opening README: %v", err)
+	}
+	if _, err := f.WriteString(marker); err != nil {
+		f.Close()
+		t.Fatalf("writing README: %v", err)
+	}
+	f.Close()
+	runGit(t, testTargetRepoPath, "add", "README.md")
+	runGit(t, testTargetRepoPath, "commit", "-m", "mnp5 pre-fix commit")
+	runGit(t, testTargetRepoPath, "push", "-u", "origin", branch)
+	preFixSHA := resolveLocalHead(t, branch)
+
+	// WaitForCI only polls gh run list at all when the repo has workflow
+	// files -- give the fixture one for the duration of this test.
+	workflowsDir := filepath.Join(testTargetRepoPath, ".github", "workflows")
+	if err := os.MkdirAll(workflowsDir, 0o755); err != nil {
+		t.Fatalf("creating .github/workflows: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(workflowsDir, "ci.yml"), []byte("name: ci\n"), 0o644); err != nil {
+		t.Fatalf("writing fake workflow file: %v", err)
+	}
+
+	t.Cleanup(func() {
+		exec.Command("git", "-C", testTargetRepoPath, "push", "origin", "--delete", branch).Run()
+		exec.Command("git", "-C", testTargetRepoPath, "checkout", "main").Run()
+		exec.Command("git", "-C", testTargetRepoPath, "branch", "-D", branch).Run()
+		os.RemoveAll(filepath.Join(testTargetRepoPath, ".github"))
+	})
+
+	origin := originURL(t)
+	binDir := t.TempDir()
+
+	// The fake gh resolves headRefOid and gh run list's headSha dynamically
+	// (via `git ls-remote` against the real bare origin) rather than from a
+	// value baked in at script-write time, since this test's whole point is
+	// that origin's head changes mid-loop (PushHead's real push) and the
+	// gate must notice.
+	mergeLogPath := filepath.Join(binDir, "merge-args.log")
+	ghScript := filepath.Join(binDir, "gh")
+	ghSrc := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  *"headRefOid"*)
+    git ls-remote %[1]q "refs/heads/%[2]s" | cut -f1
+    ;;
+  *"headRefName"*)
+    echo %[2]q
+    ;;
+  *"--json body"*)
+    echo "fake PR body"
+    ;;
+  *"comments"*)
+    echo ""
+    ;;
+  *"pr comment"*)
+    exit 0
+    ;;
+  *"--json state"*)
+    echo "OPEN"
+    ;;
+  *"run list"*)
+    current=$(git ls-remote %[1]q "refs/heads/%[2]s" | cut -f1)
+    echo "[{\"databaseId\":1,\"status\":\"completed\",\"conclusion\":\"success\",\"headSha\":\"%[3]s\"},{\"databaseId\":2,\"status\":\"completed\",\"conclusion\":\"success\",\"headSha\":\"$current\"}]"
+    ;;
+  *"pr merge"*)
+    echo "$@" >> %[4]q
+    exit 0
+    ;;
+  *)
+    echo "fake gh: unexpected invocation: $*" >&2
+    exit 1
+    ;;
+esac
+`, origin, branch, preFixSHA, mergeLogPath)
+	if err := os.WriteFile(ghScript, []byte(ghSrc), 0o755); err != nil {
+		t.Fatalf("writing fake gh script: %v", err)
+	}
+
+	// Round 0: CONCERNS. Round 1+: APPROVE -- exactly the MNP-5 shape (one
+	// real finding, one clean follow-up).
+	reviewCounterPath := filepath.Join(binDir, "review-calls")
+	reviewScript := filepath.Join(binDir, "fake-review-engine.sh")
+	reviewSrc := fmt.Sprintf(`#!/bin/sh
+n=$(cat %[1]q 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > %[1]q
+if [ "$n" -eq 1 ]; then
+  echo '{"result":"VERDICT: CONCERNS"}'
+else
+  echo '{"result":"VERDICT: APPROVE"}'
+fi
+`, reviewCounterPath)
+	if err := os.WriteFile(reviewScript, []byte(reviewSrc), 0o755); err != nil {
+		t.Fatalf("writing fake review engine script: %v", err)
+	}
+
+	// The resumed coding session: commits a fix locally, deliberately never
+	// pushes it -- unitCompletionContract's own instruction to every unit
+	// session, reproduced here as the test's actual precondition rather than
+	// asserted by inspection.
+	codingScript := filepath.Join(binDir, "fake-coding-engine.sh")
+	codingSrc := `#!/bin/sh
+echo "mnp5 post-fix line" >> README.md
+git add README.md
+git commit -q -m "mnp5 post-fix commit"
+echo '{"type":"system","subtype":"init","session_id":"resume-session"}'
+`
+	if err := os.WriteFile(codingScript, []byte(codingSrc), 0o755); err != nil {
+		t.Fatalf("writing fake coding engine script: %v", err)
+	}
+
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	g := &GhMergeGateOps{
+		RepoPath:      testTargetRepoPath,
+		PRURL:         "https://github.com/fake-owner/fake-repo/pull/42",
+		DefaultBranch: "main",
+		CodingEngine:  engine.NewClaude(codingScript),
+		ReviewEngine:  engine.NewClaude(reviewScript),
+		CodingSession: "orig-session",
+	}
+
+	if err := RunMergeGateLoop(g); err != nil {
+		t.Fatalf("RunMergeGateLoop: %v", err)
+	}
+
+	postFixSHA := resolveLocalHead(t, branch)
+	if postFixSHA == preFixSHA {
+		t.Fatal("post-loop local head == pre-fix SHA, want the resumed coding session's commit to have landed")
+	}
+
+	fetchOut, err := exec.Command("git", "-C", testTargetRepoPath, "fetch", "origin", branch).CombinedOutput()
+	if err != nil {
+		t.Fatalf("git fetch origin %s: %v\n%s", branch, err, fetchOut)
+	}
+	originHeadOut, err := exec.Command("git", "-C", testTargetRepoPath, "rev-parse", "FETCH_HEAD").Output()
+	if err != nil {
+		t.Fatalf("resolving origin's FETCH_HEAD: %v", err)
+	}
+	if got := strings.TrimSpace(string(originHeadOut)); got != postFixSHA {
+		t.Errorf("origin's %s after the loop = %s, want the post-fix SHA %s (PushHead should have landed it)", branch, got, postFixSHA)
+	}
+
+	mergeLogData, err := os.ReadFile(mergeLogPath)
+	if err != nil {
+		t.Fatalf("reading merge args log: %v", err)
+	}
+	if !strings.Contains(string(mergeLogData), "--match-head-commit "+postFixSHA) {
+		t.Errorf("gh pr merge args = %q, want them to include %q (the reviewed, post-fix commit)", mergeLogData, "--match-head-commit "+postFixSHA)
+	}
+	if strings.Contains(string(mergeLogData), preFixSHA) {
+		t.Errorf("gh pr merge args = %q, must never reference the pre-fix SHA %q -- that's the commit nobody actually reviewed", mergeLogData, preFixSHA)
+	}
+
+	reviewCalls, err := os.ReadFile(reviewCounterPath)
+	if err != nil {
+		t.Fatalf("reading review-call counter: %v", err)
+	}
+	if strings.TrimSpace(string(reviewCalls)) != "2" {
+		t.Errorf("review engine invocation count = %s, want 2 (round 0 CONCERNS, round 1 APPROVE)", reviewCalls)
+	}
+}
