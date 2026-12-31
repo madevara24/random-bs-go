@@ -1002,3 +1002,110 @@ func TestPlannerFailureOpensBlocker(t *testing.T) {
 	}
 	assertNumberedBlocker(t, v, relPath, gotAlert, "planner_failure: plan rejected after 3 rounds", true)
 }
+
+// TestBuildPlannerPromptHasUnitBoundaryRules confirms RBG-59's three new
+// planning rules (caller/signature, non-empty-diff, PR-in-Handoff) reach
+// the planner prompt verbatim via plannerCompletionContract -- these guard
+// against the two unfinishable-plan shapes seen in MNP-7 and MNP-13.
+func TestBuildPlannerPromptHasUnitBoundaryRules(t *testing.T) {
+	note := &notetask.Note{Prompt: "Do the thing."}
+	prompt := buildPlannerPrompt(note, ".rbg-task-x.md", 1, "")
+
+	wantSubstrings := []string{
+		"leave the whole repository building and its existing tests passing",
+		"changes a function's or type's signature also updates every caller in the same unit",
+		"must produce a commit with a non-empty diff",
+		"do not plan a unit whose only work is running checks, editing the task file, or writing the PR description",
+		"PR text belongs in the last code unit's Handoff entry",
+		"PR body is built from the plan summary plus `## Handoff`",
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("planner prompt missing rule text %q\nfull prompt: %s", want, prompt)
+		}
+	}
+}
+
+// TestValidatePlanUnits covers the existing empty-id/title/verify check
+// plus RBG-59's two new rejections: a unit with no paths at all, and a
+// unit whose paths are entirely the git-ignored note copy (MNP-13's
+// blocker -- that unit can never produce a real diff). A unit mixing the
+// note copy with one real file must still be accepted.
+func TestValidatePlanUnits(t *testing.T) {
+	tests := []struct {
+		name    string
+		units   []notetask.PlanUnit
+		wantErr bool
+		errHas  string
+	}{
+		{
+			name: "valid unit passes",
+			units: []notetask.PlanUnit{
+				{ID: "U1", Title: "Do it", Paths: []string{"internal/foo.go"}, Verify: "true"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "empty id fails",
+			units: []notetask.PlanUnit{
+				{ID: "", Title: "Do it", Paths: []string{"internal/foo.go"}, Verify: "true"},
+			},
+			wantErr: true,
+			errHas:  "empty id, title, or verify",
+		},
+		{
+			name: "empty title fails",
+			units: []notetask.PlanUnit{
+				{ID: "U1", Title: "  ", Paths: []string{"internal/foo.go"}, Verify: "true"},
+			},
+			wantErr: true,
+			errHas:  "empty id, title, or verify",
+		},
+		{
+			name: "empty verify fails",
+			units: []notetask.PlanUnit{
+				{ID: "U1", Title: "Do it", Paths: []string{"internal/foo.go"}, Verify: "  "},
+			},
+			wantErr: true,
+			errHas:  "empty id, title, or verify",
+		},
+		{
+			name: "empty paths fails",
+			units: []notetask.PlanUnit{
+				{ID: "U1", Title: "Do it", Paths: nil, Verify: "true"},
+			},
+			wantErr: true,
+			errHas:  "U1",
+		},
+		{
+			name: "note-copy-only path fails",
+			units: []notetask.PlanUnit{
+				{ID: "U1", Title: "Write the PR text", Paths: []string{".rbg-task-x.md"}, Verify: "true"},
+			},
+			wantErr: true,
+			errHas:  "U1",
+		},
+		{
+			name: "note copy plus a real file passes",
+			units: []notetask.PlanUnit{
+				{ID: "U1", Title: "Do it", Paths: []string{".rbg-task-x.md", "internal/foo.go"}, Verify: "true"},
+			},
+			wantErr: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validatePlanUnits(tt.units)
+			if tt.wantErr && err == nil {
+				t.Fatalf("validatePlanUnits() = nil, want an error")
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("validatePlanUnits() = %v, want no error", err)
+			}
+			if tt.wantErr && tt.errHas != "" && !strings.Contains(err.Error(), tt.errHas) {
+				t.Errorf("validatePlanUnits() error = %q, want it to contain %q", err.Error(), tt.errHas)
+			}
+		})
+	}
+}

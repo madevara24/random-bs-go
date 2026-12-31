@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -38,7 +39,7 @@ const gateTimeout = 30 * time.Second
 // plannerCompletionContract is the deliverable every planner session is
 // held to -- restated in every round's prompt, same discipline as
 // runner.go's prCompletionContract for coding sessions.
-const plannerCompletionContract = "Read this repository to understand it, then write nothing into `%[1]s` but the `## Plan` section: a short summary, then one ```yaml fenced block containing a YAML list of units, each with `id`, `title`, `paths`, `depends_on`, `accept`, and `verify` (a single runnable command that verifies that unit's own work is correct). Every unit must be small enough for one coding session to finish start-to-finish. Each field's type: `id`, `title` are a string; `paths`, `depends_on` are a list of strings; `accept`, `verify` are each one string -- use a block string (`|`) if either needs several lines, not a YAML list. If you're genuinely unsure about how to split or scope the work, optionally add a second ```yaml fenced block right after the first, `questions:`, mapping a question id to `{instructions, options: {name: description}}`. Set `status` to `done` in `%[1]s` once you're finished. Do not change any other file, do not commit, do not push, and do not open a pull request -- this is a planning session only, not a coding session."
+const plannerCompletionContract = "Read this repository to understand it, then write nothing into `%[1]s` but the `## Plan` section: a short summary, then one ```yaml fenced block containing a YAML list of units, each with `id`, `title`, `paths`, `depends_on`, `accept`, and `verify` (a single runnable command that verifies that unit's own work is correct). Every unit must be small enough for one coding session to finish start-to-finish. Each field's type: `id`, `title` are a string; `paths`, `depends_on` are a list of strings; `accept`, `verify` are each one string -- use a block string (`|`) if either needs several lines, not a YAML list. If you're genuinely unsure about how to split or scope the work, optionally add a second ```yaml fenced block right after the first, `questions:`, mapping a question id to `{instructions, options: {name: description}}`. Set `status` to `done` in `%[1]s` once you're finished. Do not change any other file, do not commit, do not push, and do not open a pull request -- this is a planning session only, not a coding session. Every unit must leave the whole repository building and its existing tests passing at the unit's own commit, and a unit that changes a function's or type's signature also updates every caller in the same unit. Every unit must produce a commit with a non-empty diff; do not plan a unit whose only work is running checks, editing the task file, or writing the PR description. The PR text belongs in the last code unit's Handoff entry, because the PR body is built from the plan summary plus `## Handoff`."
 
 // buildPlannerPrompt constructs what gets passed to the planner engine for
 // round (1-indexed) -- copyName is the note-copy's filename, same role as
@@ -68,13 +69,34 @@ func buildPlannerPrompt(note *notetask.Note, copyName string, round int, lastPar
 	return b.String()
 }
 
+// noteCopyPathPattern matches copyFileName's `.rbg-task-<slug>.md` shape --
+// used by validatePlanUnits to catch a unit whose only paths are the
+// git-ignored note copy, which can never produce a real diff (RBG-59's
+// MNP-13 blocker).
+var noteCopyPathPattern = regexp.MustCompile(`^\.rbg-task-.*\.md$`)
+
 // validatePlanUnits returns an error naming the first unit with an empty
 // id, title, or verify -- the three fields notetask.ParsePlanUnits itself
-// doesn't check but a plan gate/unit loop can't run without.
+// doesn't check but a plan gate/unit loop can't run without -- or whose
+// paths are empty or entirely the note copy, neither of which can leave a
+// unit with a real diff to commit.
 func validatePlanUnits(units []notetask.PlanUnit) error {
 	for _, u := range units {
 		if strings.TrimSpace(u.ID) == "" || strings.TrimSpace(u.Title) == "" || strings.TrimSpace(u.Verify) == "" {
 			return fmt.Errorf("plan unit %q has an empty id, title, or verify", u.ID)
+		}
+		if len(u.Paths) == 0 {
+			return fmt.Errorf("plan unit %q has no paths", u.ID)
+		}
+		onlyNoteCopy := true
+		for _, p := range u.Paths {
+			if !noteCopyPathPattern.MatchString(strings.TrimSpace(p)) {
+				onlyNoteCopy = false
+				break
+			}
+		}
+		if onlyNoteCopy {
+			return fmt.Errorf("plan unit %q has only the task note-copy as its paths, so it can never produce a real diff", u.ID)
 		}
 	}
 	return nil
